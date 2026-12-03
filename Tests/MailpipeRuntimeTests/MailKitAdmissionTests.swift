@@ -515,4 +515,61 @@ final class MailKitAdmissionTests: XCTestCase {
         XCTAssertEqual(records.count, 2)
         XCTAssertTrue(records.allSatisfy { $0.state == .draftReady && $0.canDisplayInWorkbench })
     }
+
+    func testMailboxAuditBacksOffAfterTimeoutAndAvoidsReauditingStalledQueue() async throws {
+        actor FlakyOracle {
+            var calls = 0
+            var shouldTimeout = true
+            func setShouldTimeout(_ value: Bool) { shouldTimeout = value }
+            func classify(_ queries: [MailMessageLookup]) throws -> [MailMailboxDisposition] {
+                calls += 1
+                if shouldTimeout { throw MailpipeError.timedOut }
+                return Array(repeating: .active, count: queries.count)
+            }
+        }
+        let oracle = FlakyOracle()
+        let model = FakeReplyModel()
+        let pipeline = try await pipeline(model: model, classifyMailboxes: { try await oracle.classify($0) },
+                                          mailboxAuditInterval: 60)
+        let t0 = Date(timeIntervalSinceReferenceDate: 2_000_000)
+        let raw = Data("Content-Type: text/plain\r\n\r\nPlease review the schedule.".utf8)
+
+        XCTAssertEqual(try pipeline.inbox.receiveMailKitMessage(subject: "Schedule 1", sender: "peer@example.com",
+            headers: ["Message-ID": ["<timeout-1@example.com>"]], rawData: raw), .finished)
+        try await pipeline.pump(now: t0)
+        var calls = await oracle.calls
+        XCTAssertEqual(calls, 1)
+
+        // Cooldown suppresses repeated Apple Mail queries even on activation ticks and new imports.
+        try await pipeline.pump(mailboxAuditMinInterval: 5, now: t0.addingTimeInterval(15))
+        XCTAssertEqual(try pipeline.inbox.receiveMailKitMessage(subject: "Schedule 2", sender: "peer@example.com",
+            headers: ["Message-ID": ["<timeout-2@example.com>"]], rawData: raw), .finished)
+        try await pipeline.pump(now: t0.addingTimeInterval(120))
+        calls = await oracle.calls
+        XCTAssertEqual(calls, 1)
+        let draftedDuringCooldown = await model.calls
+        XCTAssertEqual(draftedDuringCooldown, 2)
+
+        // After the 300s cooldown expires, auditing resumes cleanly.
+        await oracle.setShouldTimeout(false)
+        try await pipeline.pump(now: t0.addingTimeInterval(301))
+        calls = await oracle.calls
+        XCTAssertEqual(calls, 2)
+
+        // A queued item that cannot dispatch yet (no executable) must not trigger minInterval=0 on every fallback tick.
+        try await pipeline.updateSettings {
+            $0.executable = nil
+            $0.permission = CapturePermission(delivery: .mailKit)
+        }
+        XCTAssertEqual(try pipeline.inbox.receiveMailKitMessage(subject: "Queued stall", sender: "peer@example.com",
+            headers: ["Message-ID": ["<stalled-queue@example.com>"]], rawData: raw), .finished)
+        try await pipeline.pump(now: t0.addingTimeInterval(302))
+        calls = await oracle.calls
+        XCTAssertEqual(calls, 3)
+
+        // 15s fallback tick sees the same already-audited queued item and respects mailboxAuditInterval.
+        try await pipeline.pump(now: t0.addingTimeInterval(317))
+        calls = await oracle.calls
+        XCTAssertEqual(calls, 3)
+    }
 }

@@ -125,67 +125,177 @@ public enum AppleMailReplyIdentity {
 
     on classifyJunkOrTrash(targetIDs, expectedSubjects)
         set results to {}
+        set totalCount to count of targetIDs
+        if totalCount is 0 then return results
+        script BoxView
+            property ids : {}
+            property subjects : {}
+            property junkFlags : {}
+            property deletedFlags : {}
+        end script
         with timeout of 15 seconds
             tell application id "com.apple.mail"
                 set inboxBoxes to my collectBoxes(inbox)
                 set junkBoxes to my collectBoxes(junk mailbox)
                 set trashBoxes to my collectBoxes(trash mailbox)
                 set excludedBoxes to junkBoxes & trashBoxes
-                set totalCount to count of targetIDs
-                repeat with idx from 1 to totalCount
-                    set targetID to item idx of targetIDs
-                    set expectedSubject to item idx of expectedSubjects
-                    set hasActiveInbox to false
-                    set hasJunkOrDeletedInbox to false
-                    repeat with box in inboxBoxes
-                        set currentBox to contents of box
-                        set hits to {}
-                        try
-                            set hits to every message of currentBox whose message id is targetID
-                        on error errorMessage number errorNumber
-                            if errorNumber is -1743 or errorNumber is -1712 then error errorMessage number errorNumber
-                        end try
-                        repeat with hit in hits
-                            set currentHit to contents of hit
-                            if (subject of currentHit) is expectedSubject then
-                                if (junk mail status of currentHit) or (deleted status of currentHit) then
-                                    set hasJunkOrDeletedInbox to true
-                                else
-                                    set hasActiveInbox to true
-                                    exit repeat
+
+                set excludedFlags to {}
+                set activeFlags to {}
+                repeat totalCount times
+                    set end of excludedFlags to false
+                    set end of activeFlags to false
+                end repeat
+                set anyExcluded to false
+
+                -- Pass 1: Single-pass bulk ID fetch per Junk/Trash mailbox (O(mailboxes) Apple Events).
+                repeat with box in excludedBoxes
+                    set currentBox to contents of box
+                    set BoxView's ids to {}
+                    try
+                        set BoxView's ids to message id of every message of currentBox
+                    on error errorMessage number errorNumber
+                        if errorNumber is -1743 or errorNumber is -1712 then error errorMessage number errorNumber
+                    end try
+                    set msgCount to count of BoxView's ids
+                    if msgCount > 0 then
+                        set subjectsLoaded to false
+                        set subjectsAligned to false
+                        repeat with idx from 1 to totalCount
+                            if not (item idx of excludedFlags) then
+                                set targetID to item idx of targetIDs
+                                if BoxView's ids contains targetID then
+                                    if not subjectsLoaded then
+                                        set subjectsLoaded to true
+                                        set BoxView's subjects to {}
+                                        try
+                                            set BoxView's subjects to subject of every message of currentBox
+                                        on error errorMessage number errorNumber
+                                            if errorNumber is -1743 or errorNumber is -1712 then error errorMessage number errorNumber
+                                        end try
+                                        set subjectsAligned to ((count of BoxView's subjects) is msgCount)
+                                    end if
+                                    if subjectsAligned then
+                                        set expectedSubject to item idx of expectedSubjects
+                                        repeat with pos from 1 to msgCount
+                                            if (item pos of BoxView's ids) is targetID and (item pos of BoxView's subjects) is expectedSubject then
+                                                set item idx of excludedFlags to true
+                                                set anyExcluded to true
+                                                exit repeat
+                                            end if
+                                        end repeat
+                                    end if
                                 end if
                             end if
                         end repeat
-                        if hasActiveInbox then exit repeat
-                    end repeat
-                    if hasActiveInbox then
-                        set end of results to "active"
-                    else if hasJunkOrDeletedInbox then
-                        set end of results to "junkOrTrash"
-                    else
-                        set foundExcluded to false
-                        repeat with box in excludedBoxes
-                            set currentBox to contents of box
-                            set hits to {}
-                            try
-                                set hits to every message of currentBox whose message id is targetID
-                            on error errorMessage number errorNumber
-                                if errorNumber is -1743 or errorNumber is -1712 then error errorMessage number errorNumber
-                            end try
-                            repeat with hit in hits
-                                set currentHit to contents of hit
-                                if (subject of currentHit) is expectedSubject then
-                                    set foundExcluded to true
-                                    exit repeat
+                    end if
+                end repeat
+
+                -- Pass 2: Single-pass check for junk/deleted messages still inside Inbox.
+                repeat with box in inboxBoxes
+                    set currentBox to contents of box
+                    set BoxView's ids to {}
+                    try
+                        set BoxView's ids to message id of (every message of currentBox whose junk mail status is true or deleted status is true)
+                    on error errorMessage number errorNumber
+                        if errorNumber is -1743 or errorNumber is -1712 then error errorMessage number errorNumber
+                    end try
+                    set msgCount to count of BoxView's ids
+                    if msgCount > 0 then
+                        set subjectsLoaded to false
+                        set subjectsAligned to false
+                        repeat with idx from 1 to totalCount
+                            if not (item idx of excludedFlags) then
+                                set targetID to item idx of targetIDs
+                                if BoxView's ids contains targetID then
+                                    if not subjectsLoaded then
+                                        set subjectsLoaded to true
+                                        set BoxView's subjects to {}
+                                        try
+                                            set BoxView's subjects to subject of (every message of currentBox whose junk mail status is true or deleted status is true)
+                                        on error errorMessage number errorNumber
+                                            if errorNumber is -1743 or errorNumber is -1712 then error errorMessage number errorNumber
+                                        end try
+                                        set subjectsAligned to ((count of BoxView's subjects) is msgCount)
+                                    end if
+                                    if subjectsAligned then
+                                        set expectedSubject to item idx of expectedSubjects
+                                        repeat with pos from 1 to msgCount
+                                            if (item pos of BoxView's ids) is targetID and (item pos of BoxView's subjects) is expectedSubject then
+                                                set item idx of excludedFlags to true
+                                                set anyExcluded to true
+                                                exit repeat
+                                            end if
+                                        end repeat
+                                    end if
+                                end if
+                            end if
+                        end repeat
+                    end if
+                end repeat
+
+                -- Pass 3: Only when a query matched Junk/Trash/deleted, confirm no active copy remains in Inbox.
+                set inboxAuditConsistent to true
+                if anyExcluded then
+                    repeat with box in inboxBoxes
+                        set currentBox to contents of box
+                        set BoxView's ids to {}
+                        try
+                            set BoxView's ids to message id of every message of currentBox
+                        on error errorMessage number errorNumber
+                            if errorNumber is -1743 or errorNumber is -1712 then error errorMessage number errorNumber
+                            set inboxAuditConsistent to false
+                        end try
+                        set msgCount to count of BoxView's ids
+                        if msgCount > 0 then
+                            set detailsLoaded to false
+                            set detailsAligned to false
+                            repeat with idx from 1 to totalCount
+                                if (item idx of excludedFlags) and not (item idx of activeFlags) then
+                                    set targetID to item idx of targetIDs
+                                    if BoxView's ids contains targetID then
+                                        if not detailsLoaded then
+                                            set detailsLoaded to true
+                                            set BoxView's subjects to {}
+                                            set BoxView's junkFlags to {}
+                                            set BoxView's deletedFlags to {}
+                                            try
+                                                set BoxView's subjects to subject of every message of currentBox
+                                                set BoxView's junkFlags to junk mail status of every message of currentBox
+                                                set BoxView's deletedFlags to deleted status of every message of currentBox
+                                            on error errorMessage number errorNumber
+                                                if errorNumber is -1743 or errorNumber is -1712 then error errorMessage number errorNumber
+                                            end try
+                                            set detailsAligned to ((count of BoxView's subjects) is msgCount and (count of BoxView's junkFlags) is msgCount and (count of BoxView's deletedFlags) is msgCount)
+                                        end if
+                                        if not detailsAligned then
+                                            -- Fail open if a concurrent mailbox update shifted list indices mid-read.
+                                            set item idx of activeFlags to true
+                                        else
+                                            set expectedSubject to item idx of expectedSubjects
+                                            repeat with pos from 1 to msgCount
+                                                if (item pos of BoxView's ids) is targetID and (item pos of BoxView's subjects) is expectedSubject then
+                                                    if not (item pos of BoxView's junkFlags) and not (item pos of BoxView's deletedFlags) then
+                                                        set item idx of activeFlags to true
+                                                        exit repeat
+                                                    end if
+                                                end if
+                                            end repeat
+                                        end if
+                                    end if
                                 end if
                             end repeat
-                            if foundExcluded then exit repeat
-                        end repeat
-                        if foundExcluded then
-                            set end of results to "junkOrTrash"
-                        else
-                            set end of results to "unknown"
                         end if
+                    end repeat
+                end if
+
+                repeat with idx from 1 to totalCount
+                    if item idx of activeFlags then
+                        set end of results to "active"
+                    else if (item idx of excludedFlags) and inboxAuditConsistent then
+                        set end of results to "junkOrTrash"
+                    else
+                        set end of results to "unknown"
                     end if
                 end repeat
             end tell

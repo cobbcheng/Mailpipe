@@ -52,6 +52,9 @@ final class IdentityQueryTests: XCTestCase {
         XCTAssertTrue(script.contains("deleted status"))
         XCTAssertTrue(script.contains("-1743"))
         XCTAssertTrue(script.contains("-1712"))
+        // Bulk per-mailbox ID scan avoids O(queries * mailboxes) Apple Events on Mail's main thread.
+        XCTAssertTrue(script.contains("message id of every message of currentBox"))
+        XCTAssertFalse(script.contains("whose message id is targetID"))
 
         XCTAssertEqual(try AppleMailReplyIdentity.classifyJunkOrTrash([]), [])
         XCTAssertThrowsError(try AppleMailReplyIdentity.classifyJunkOrTrash([

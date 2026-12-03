@@ -36,6 +36,8 @@ public actor ReplyPipeline {
     private let classifyMailboxes: MailMailboxClassifier
     private let mailboxAuditInterval: TimeInterval
     private var lastMailboxAuditAt: Date?
+    private var mailboxAuditCooldownUntil: Date?
+    private var lastAuditedQueuedIDs: Set<String> = []
     private var mailboxAuditDenied = false
     let model: ReplyModelFactory
     public private(set) var pumping = false
@@ -45,7 +47,7 @@ public actor ReplyPipeline {
     public init(store: PipelineStore, inbox: CaptureInbox, resolve: @escaping MailIdentityResolver,
                 composeInboxes: @escaping @Sendable () async throws -> [AccountScope] = { [] },
                 classifyMailboxes: @escaping MailMailboxClassifier = { Array(repeating: .unknown, count: $0.count) },
-                mailboxAuditInterval: TimeInterval = 60,
+                mailboxAuditInterval: TimeInterval = 300,
                 model: @escaping ReplyModelFactory = makeReplyModel) {
         self.composeInboxes = composeInboxes
         self.classifyMailboxes = classifyMailboxes
@@ -289,13 +291,15 @@ public actor ReplyPipeline {
         pumping = true; defer { pumping = false }
         let imported = try await importCaptures()
         let initialRecords = try await store.records()
-        let hasQueued = initialRecords.contains {
-            $0.discardedAt == nil && $0.excludedFromAuthorizedInbox != true &&
-            !$0.syntheticAuthorized && $0.manualExecutable == nil &&
-            [.awaitingAccount, .queued, .draftQueued].contains($0.state)
-        }
-        let minInterval = (imported || hasQueued) ? 0 : (mailboxAuditMinInterval ?? mailboxAuditInterval)
-        try await auditJunkOrTrash(minInterval: minInterval, now: now)
+        let queuedIDs = Set(initialRecords.compactMap { item -> String? in
+            guard item.discardedAt == nil, item.excludedFromAuthorizedInbox != true,
+                  !item.syntheticAuthorized, item.manualExecutable == nil,
+                  [.awaitingAccount, .queued, .draftQueued].contains(item.state) else { return nil }
+            return item.id
+        })
+        let hasUnauditedQueued = !queuedIDs.isSubset(of: lastAuditedQueuedIDs)
+        let minInterval = (imported || hasUnauditedQueued) ? 0 : (mailboxAuditMinInterval ?? mailboxAuditInterval)
+        try await auditJunkOrTrash(minInterval: minInterval, now: now, queuedIDs: queuedIDs)
         for item in try await store.records().prefix(1_000) {
             try Task.checkCancellation()
             let settings = try await store.settings()
@@ -305,9 +309,12 @@ public actor ReplyPipeline {
         }
     }
 
-    private func auditJunkOrTrash(minInterval: TimeInterval, now: Date) async throws {
+    private func auditJunkOrTrash(minInterval: TimeInterval, now: Date, queuedIDs: Set<String>) async throws {
         try Task.checkCancellation()
         guard !mailboxAuditDenied else { return }
+        if let cooldownUntil = mailboxAuditCooldownUntil, now < cooldownUntil {
+            return
+        }
         let settings = try await store.settings()
         guard !settings.paused, settings.permission != nil else { return }
         if minInterval > 0, let last = lastMailboxAuditAt, now.timeIntervalSince(last) < minInterval {
@@ -327,6 +334,8 @@ public actor ReplyPipeline {
         }
         guard !candidates.isEmpty else {
             lastMailboxAuditAt = now
+            mailboxAuditCooldownUntil = nil
+            lastAuditedQueuedIDs = queuedIDs
             return
         }
         let batch = Array(candidates.suffix(100))
@@ -342,15 +351,20 @@ public actor ReplyPipeline {
             lastMailboxAuditAt = now
             return
         } catch {
+            // Back off after timeouts or transient Apple Mail errors instead of hammering Mail's main thread.
             lastMailboxAuditAt = now
+            mailboxAuditCooldownUntil = now.addingTimeInterval(max(mailboxAuditInterval, 300))
             return
         }
         guard dispositions.count == batch.count else {
             lastMailboxAuditAt = now
+            mailboxAuditCooldownUntil = now.addingTimeInterval(max(mailboxAuditInterval, 300))
             return
         }
         guard try await mailReadStillAuthorized(settings) else { return }
         lastMailboxAuditAt = now
+        mailboxAuditCooldownUntil = nil
+        lastAuditedQueuedIDs = queuedIDs
         for (candidate, disposition) in zip(batch, dispositions) where disposition == .junkOrTrash {
             guard var current = try await store.record(candidate.id),
                   current.discardedAt == nil,
